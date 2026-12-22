@@ -1,0 +1,680 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Lantern Keeper's Room — an escape room</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b1220;height:100%;overflow:hidden}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(1200px 700px at 50% 40%,#16263f,#0b1220)}
+  canvas{box-shadow:0 24px 80px rgba(0,0,0,.65);border-radius:10px;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/* The Lantern Keeper's Room — an original one-room escape game.
+   Three locks on one door: a padlock, a keypad, and a missing handle.
+   Every clue is hidden in plain sight in the room itself. */
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+const W=1280,H=720;
+function fit(){const s=Math.min(innerWidth/W,innerHeight/H);cv.style.width=(W*s)+'px';cv.style.height=(H*s)+'px';}
+addEventListener('resize',fit);fit();
+
+const S={
+  screen:'title', panel:null, msg:'', msgT:0, hover:null, selected:null,
+  inv:[], flags:{}, keypad:'', dial:[0,0,0], dialSel:0,
+  startAt:0, elapsed:0, hints:0, muted:false, won:false, shake:0,
+};
+const ITEMS={
+  smallkey:{name:'Small brass key',icon:'key',color:'#d9a441'},
+  screwdriver:{name:'Screwdriver',icon:'driver',color:'#c7503c'},
+  ironkey:{name:'Iron key',icon:'key',color:'#9fb4c4'},
+  handle:{name:'Brass door handle',icon:'handle',color:'#e0b34e'},
+};
+const HINTS=[
+  'Something glints in the plant pot by the window.',
+  'A small key fits a small lock — try the desk drawer.',
+  'The note mentions the clock. Look at where its hands stopped.',
+  'Four digits, hour then minute: the keypad wants the stopped time.',
+  'A screwdriver opens more than screws. Check the vent grille.',
+  'The iron key was made for the padlock on the door.',
+  'Count what is in the painting: gulls, boats, stars. In that order.',
+  'Turn the safe dial to the three numbers from the painting.',
+  'Fit the brass handle, undo all three locks, and walk out.',
+];
+let hintIdx=0;
+
+/* ---------- tiny synth ---------- */
+let AC=null;
+function audio(){if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)();}catch(e){}}if(AC&&AC.state==='suspended')AC.resume();return AC;}
+function tone(f,d,type,g,slide){if(S.muted)return;const a=audio();if(!a)return;const o=a.createOscillator(),v=a.createGain();
+  o.type=type||'sine';o.frequency.value=f;if(slide)o.frequency.exponentialRampToValueAtTime(slide,a.currentTime+d);
+  v.gain.setValueAtTime(g||.08,a.currentTime);v.gain.exponentialRampToValueAtTime(.0001,a.currentTime+d);
+  o.connect(v).connect(a.destination);o.start();o.stop(a.currentTime+d);}
+const sClick=()=>tone(660,.06,'triangle',.05);
+const sPick=()=>{tone(880,.09,'triangle',.07);setTimeout(()=>tone(1320,.12,'triangle',.06),70);};
+const sUnlock=()=>{tone(392,.12,'square',.05);setTimeout(()=>tone(587,.16,'square',.05),110);setTimeout(()=>tone(784,.24,'triangle',.08),230);};
+const sBad=()=>tone(160,.18,'sawtooth',.05,110);
+const sCreak=()=>tone(90,.5,'sawtooth',.04,55);
+
+function say(m){S.msg=m;S.msgT=performance.now();}
+function has(id){return S.inv.includes(id);}
+function give(id){if(!has(id)){S.inv.push(id);sPick();}}
+function locksOpen(){return (S.flags.padlock?1:0)+(S.flags.keypad?1:0)+(S.flags.handle?1:0);}
+
+/* ---------- hotspots ---------- */
+const SPOTS=[
+ {id:'window',x:64,y:74,w:238,h:262,label:'Window — the sea, the light'},
+ {id:'plant',x:96,y:392,w:120,h:150,label:'Plant pot'},
+ {id:'safe',x:252,y:452,w:168,h:168,label:'Iron safe — a dial lock'},
+ {id:'painting',x:348,y:84,w:232,h:168,label:'Painting — “Morning Count”'},
+ {id:'clock',x:612,y:78,w:104,h:150,label:'Wall clock'},
+ {id:'desk',x:430,y:398,w:330,h:190,label:'Keeper’s desk'},
+ {id:'drawer',x:452,y:452,w:150,h:74,label:'Desk drawer'},
+ {id:'books',x:800,y:104,w:176,h:330,label:'Bookshelf'},
+ {id:'vent',x:816,y:462,w:140,h:96,label:'Vent grille'},
+ {id:'lamp',x:700,y:330,w:84,h:120,label:'Oil lamp'},
+ {id:'cat',x:806,y:562,w:170,h:70,label:'Miso the cat'},
+ {id:'padlock',x:1032,y:300,w:66,h:86,label:'Padlock'},
+ {id:'keypad',x:1124,y:292,w:76,h:104,label:'Keypad lock'},
+ {id:'handle',x:1064,y:424,w:86,h:56,label:'Where the handle should be'},
+ {id:'door',x:1010,y:96,w:222,h:512,label:'The door — three locks'},
+];
+function spotAt(mx,my){ // smallest matching spot wins, so locks beat the door
+  let best=null,bestA=1e12;
+  for(const s of SPOTS){if(mx>=s.x&&mx<=s.x+s.w&&my>=s.y&&my<=s.y+s.h){const a=s.w*s.h;if(a<bestA){bestA=a;best=s;}}}
+  return best;
+}
+
+function act(id){
+  const f=S.flags;
+  switch(id){
+    case 'window': say('Moonlight on the water. The lighthouse beam sweeps past, patient as ever.'); sClick(); break;
+    case 'plant':
+      if(!f.plantKey){f.plantKey=true;give('smallkey');say('Under the damp soil: a small brass key. The keeper hides things badly.');}
+      else say('Just soil and a stubborn fern now.'); break;
+    case 'drawer':
+      if(!f.drawer){
+        if(has('smallkey')){f.drawer=true;give('screwdriver');S.panel='note';sUnlock();
+          say('The drawer opens: a screwdriver, and a note in the keeper’s hand.');}
+        else{say('Locked. A small keyhole, polished bright by use.');sBad();}
+      } else {S.panel='note';sClick();}
+      break;
+    case 'desk': say('Charts, a cold cup of tea, and a logbook open to last night: “Light out at the usual hour.”'); sClick(); break;
+    case 'clock': S.panel='clock'; sClick(); break;
+    case 'painting': S.panel='painting'; sClick(); break;
+    case 'books': say('Tide tables, knot manuals, a novel with a cracked spine. Nothing behind them but dust.'); sClick(); break;
+    case 'lamp': say('The lamp is lit and trimmed. Whoever locked you in was polite about it.'); sClick(); break;
+    case 'cat': say('Miso opens one eye, decides you are not breakfast, and sleeps on.'); tone(520,.15,'sine',.05,700); break;
+    case 'vent':
+      if(!f.vent){
+        if(has('screwdriver')){f.vent=true;give('ironkey');sUnlock();
+          say('Four screws out. Behind the grille, wrapped in oilcloth: an iron key.');}
+        else{say('A vent grille, screwed shut with four flat-head screws.');sBad();}
+      } else say('The empty vent breathes cold air from the tower stairs.');
+      break;
+    case 'safe':
+      if(f.safe){say('The safe stands open and empty. The handle was its only treasure.');}
+      else{S.panel='dial';sClick();}
+      break;
+    case 'padlock':
+      if(f.padlock)say('The padlock hangs open, defeated.');
+      else if(has('ironkey')){f.padlock=true;sUnlock();say('The iron key turns with a deep, satisfying clunk. One lock down.');checkDoor();}
+      else{say('A heavy padlock. It wants a heavy key.');sBad();}
+      break;
+    case 'keypad':
+      if(f.keypad)say('The keypad glows green. Two locks down, in spirit.');
+      else{S.panel='keypad';S.keypad='';sClick();}
+      break;
+    case 'handle':
+      if(f.handle)say('The brass handle sits snug, ready to turn.');
+      else if(has('handle')){f.handle=true;sUnlock();say('The handle clicks into its socket. Now the door has everything it needs.');checkDoor();}
+      else{say('An empty socket where the door handle should be. Someone took it on purpose.');sBad();}
+      break;
+    case 'door':
+      if(locksOpen()===3)win();
+      else{say('Three locks: padlock, keypad, and no handle at all. '+locksOpen()+' of 3 undone.');sBad();S.shake=6;}
+      break;
+  }
+}
+function checkDoor(){if(locksOpen()===3)say('All three locks undone. The door is yours — click it and walk out.');}
+function win(){S.won=true;S.screen='win';S.elapsed=(performance.now()-S.startAt)/1000;sCreak();
+  setTimeout(()=>{tone(523,.3,'triangle',.08);setTimeout(()=>tone(659,.3,'triangle',.08),180);setTimeout(()=>tone(784,.5,'triangle',.09),360);},350);}
+
+function tryKeypad(){
+  if(S.keypad==='0415'){S.flags.keypad=true;S.panel=null;sUnlock();
+    say('0415 — the minute the light went out. The keypad chirps green.');checkDoor();}
+  else{sBad();S.shake=6;say('A flat buzz. Wrong code.');S.keypad='';}
+}
+function tryDial(){
+  if(S.dial.join('-')==='7-3-9'){S.flags.safe=true;S.panel=null;give('handle');sUnlock();
+    say('7 gulls, 3 boats, 9 stars. The safe sighs open: a brass door handle inside.');}
+  else{sBad();S.shake=6;say('The dial spins freely and catches on nothing. Wrong numbers.');}
+}
+
+/* ---------- input ---------- */
+function toGame(e){const r=cv.getBoundingClientRect();
+  return{x:(e.clientX-r.left)*W/r.width,y:(e.clientY-r.top)*H/r.height};}
+cv.addEventListener('mousemove',e=>{const p=toGame(e);S.hover=S.screen==='play'&&!S.panel?spotAt(p.x,p.y):null;});
+cv.addEventListener('click',e=>{
+  const p=toGame(e);audio();
+  if(S.screen==='title'){S.screen='play';S.startAt=performance.now();sClick();
+    say('You woke in the lantern keeper’s room. The door has three locks. Everything you need is in plain sight.');return;}
+  if(S.screen==='win'){reset();return;}
+  if(S.panel){panelClick(p.x,p.y);return;}
+  // inventory / buttons row
+  if(p.y>648){invClick(p.x,p.y);return;}
+  const s=spotAt(p.x,p.y);if(s)act(s.id);
+});
+function invClick(x,y){
+  if(x>1150&&x<1264&&y>656&&y<706){ // hint
+    S.hints++;say('Hint: '+HINTS[Math.min(hintIdx,HINTS.length-1)]);hintIdx++;sClick();return;}
+  if(x>1040&&x<1140&&y>656&&y<706){S.muted=!S.muted;say(S.muted?'Sound off.':'Sound on.');return;}
+  S.inv.forEach((id,i)=>{const bx=250+i*92;if(x>bx&&x<bx+80&&y>654&&y<710){
+    S.selected=S.selected===id?null:id;sClick();say(ITEMS[id].name+(S.selected?' — selected. Click where it belongs.':''));}});
+}
+function panelClick(x,y){
+  const cx=W/2,cy=H/2;
+  if(x>cx+238&&x<cx+282&&y>cy-238&&y<cy-194){S.panel=null;sClick();return;} // close X
+  if(S.panel==='keypad'){
+    const keys=['1','2','3','4','5','6','7','8','9','C','0','⏎'];
+    keys.forEach((k,i)=>{const kx=cx-105+(i%3)*74,ky=cy-40+Math.floor(i/3)*66;
+      if(x>kx&&x<kx+62&&y>ky&&y<ky+54){tone(700+ +k*30||500,.06,'square',.04);
+        if(k==='C')S.keypad='';else if(k==='⏎')tryKeypad();
+        else if(S.keypad.length<4)S.keypad+=k;}});
+  }else if(S.panel==='dial'){
+    for(let i=0;i<3;i++){const dx=cx-130+i*130;
+      if(x>dx-46&&x<dx+46&&y>cy-118&&y<cy-72){S.dial[i]=(S.dial[i]+1)%10;S.dialSel=i;sClick();}
+      if(x>dx-46&&x<dx+46&&y>cy+52&&y<cy+98){S.dial[i]=(S.dial[i]+9)%10;S.dialSel=i;sClick();}}
+    if(x>cx-90&&x<cx+90&&y>cy+128&&y<cy+182)tryDial();
+  }else{S.panel=null;sClick();}
+}
+addEventListener('keydown',e=>{
+  if(S.screen==='title'&&(e.key==='Enter'||e.key===' ')){cv.dispatchEvent(new MouseEvent('click',{clientX:0,clientY:0}));return;}
+  if(e.key==='Escape'){S.panel=null;return;}
+  if(e.key==='m'||e.key==='M'){S.muted=!S.muted;return;}
+  if(e.key==='h'||e.key==='H'){if(S.screen==='play'){S.hints++;say('Hint: '+HINTS[Math.min(hintIdx,HINTS.length-1)]);hintIdx++;}return;}
+  if(e.key==='r'||e.key==='R'){reset();return;}
+  if(S.panel==='keypad'){
+    if(/^[0-9]$/.test(e.key)&&S.keypad.length<4){S.keypad+=e.key;sClick();}
+    if(e.key==='Backspace')S.keypad=S.keypad.slice(0,-1);
+    if(e.key==='Enter')tryKeypad();
+  }
+  if(S.panel==='dial'){
+    if(e.key==='ArrowLeft')S.dialSel=(S.dialSel+2)%3;
+    if(e.key==='ArrowRight')S.dialSel=(S.dialSel+1)%3;
+    if(e.key==='ArrowUp'){S.dial[S.dialSel]=(S.dial[S.dialSel]+1)%10;sClick();}
+    if(e.key==='ArrowDown'){S.dial[S.dialSel]=(S.dial[S.dialSel]+9)%10;sClick();}
+    if(e.key==='Enter')tryDial();
+  }
+});
+function reset(){S.screen='title';S.panel=null;S.inv=[];S.flags={};S.keypad='';S.dial=[0,0,0];
+  S.hints=0;hintIdx=0;S.won=false;S.selected=null;say('');}
+
+/* ---------- drawing helpers ---------- */
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function grad(x,y,w,h,stops){const g=ctx.createLinearGradient(x,y,x,y+h);
+  stops.forEach(s=>g.addColorStop(s[0],s[1]));ctx.fillStyle=g;ctx.fillRect(x,y,w,h);}
+function text(t,x,y,size,color,align,weight,font){
+  ctx.fillStyle=color;ctx.font=(weight||'600')+' '+size+'px '+(font||'Georgia,serif');
+  ctx.textAlign=align||'left';ctx.textBaseline='middle';ctx.fillText(t,x,y);}
+function shadow(x,y,w,h){ctx.fillStyle='rgba(0,0,0,.28)';rr(x+5,y+7,w,h,8);ctx.fill();}
+
+function drawRoom(t){
+  // wall + wainscot + floor
+  grad(0,0,W,560,[[0,'#33475e'],[.55,'#2a3c50'],[1,'#22344a']]);
+  ctx.fillStyle='rgba(255,255,255,.035)';
+  for(let x=0;x<W;x+=86)ctx.fillRect(x,0,2,560);
+  ctx.fillStyle='#1d2c3f';ctx.fillRect(0,486,W,74);
+  ctx.fillStyle='#16232f';ctx.fillRect(0,480,W,8);
+  grad(0,560,W,92,[[0,'#5a4030'],[1,'#3d2a1e']]);
+  ctx.strokeStyle='rgba(0,0,0,.35)';ctx.lineWidth=2;
+  for(let x=-200;x<W+200;x+=118){ctx.beginPath();ctx.moveTo(x,560);ctx.lineTo(x-60,652);ctx.stroke();}
+  ctx.beginPath();ctx.moveTo(0,592);ctx.lineTo(W,592);ctx.moveTo(0,624);ctx.lineTo(W,624);ctx.stroke();
+  // rug
+  ctx.save();ctx.translate(640,606);ctx.scale(1,.32);
+  ctx.fillStyle='#7a3040';ctx.beginPath();ctx.arc(0,0,300,0,7);ctx.fill();
+  ctx.strokeStyle='#c8a15a';ctx.lineWidth=10;ctx.beginPath();ctx.arc(0,0,272,0,7);ctx.stroke();
+  ctx.strokeStyle='#a8505f';ctx.lineWidth=16;ctx.beginPath();ctx.arc(0,0,218,0,7);ctx.stroke();
+  ctx.restore();
+  drawWindow(t);drawPainting(348,84,232,168,false);drawClock(612,78,104,150);
+  drawPlant();drawSafe();drawDesk(t);drawBooks();drawVent();drawCat(t);drawDoor(t);
+  // lamp glow + vignette
+  const flick=.9+.1*Math.sin(t/90)+.04*Math.sin(t/31);
+  let g=ctx.createRadialGradient(742,372,10,742,372,430*flick);
+  g.addColorStop(0,'rgba(255,190,90,.34)');g.addColorStop(1,'rgba(255,190,90,0)');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,652);
+  g=ctx.createRadialGradient(640,330,320,640,330,860);
+  g.addColorStop(0,'rgba(0,0,0,0)');g.addColorStop(1,'rgba(2,6,14,.55)');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,652);
+  // dust motes
+  ctx.fillStyle='rgba(255,230,180,.5)';
+  for(let i=0;i<26;i++){const dx=(i*173+t/38*(1+i%3))%W,dy=90+((i*97)%440)+Math.sin(t/700+i)*8;
+    ctx.globalAlpha=.12+.2*((i*7)%5)/5;ctx.beginPath();ctx.arc(dx,dy,1.6,0,7);ctx.fill();}
+  ctx.globalAlpha=1;
+}
+function drawWindow(t){
+  shadow(64,74,238,262);
+  grad(76,86,214,238,[[0,'#0a1a33'],[.6,'#123055'],[1,'#1b4470']]);
+  // stars + moon
+  ctx.fillStyle='#dfeaff';
+  for(let i=0;i<40;i++){const sx=84+(i*53)%198,sy=92+(i*37)%130;ctx.globalAlpha=.35+.6*((i*13)%7)/7;
+    ctx.fillRect(sx,sy,2,2);}
+  ctx.globalAlpha=1;ctx.fillStyle='#f4ecd2';ctx.beginPath();ctx.arc(248,128,21,0,7);ctx.fill();
+  ctx.fillStyle='#10294a';ctx.beginPath();ctx.arc(238,120,18,0,7);ctx.fill();
+  // sea + lighthouse beam
+  grad(76,238,214,86,[[0,'#17406e'],[1,'#0d2c50']]);
+  ctx.strokeStyle='rgba(190,220,255,.5)';ctx.lineWidth=2;
+  for(let i=0;i<5;i++){ctx.beginPath();
+    for(let x=0;x<=214;x+=14)ctx.lineTo(76+x,252+i*15+Math.sin(t/600+x/26+i)*2.4);ctx.stroke();}
+  ctx.fillStyle='#e8e2d2';ctx.beginPath();ctx.moveTo(96,238);ctx.lineTo(104,176);ctx.lineTo(118,176);ctx.lineTo(126,238);ctx.fill();
+  ctx.fillStyle='#b8433a';ctx.fillRect(100,196,22,13);ctx.fillRect(103,172,16,8);
+  const beam=.5+.5*Math.sin(t/1600);
+  ctx.fillStyle='rgba(255,236,170,'+(.10+.16*beam)+')';
+  ctx.beginPath();ctx.moveTo(111,168);ctx.lineTo(290,120+70*beam);ctx.lineTo(290,196+70*beam);ctx.fill();
+  ctx.fillStyle='#ffe9a8';ctx.beginPath();ctx.arc(111,168,6,0,7);ctx.fill();
+  // frame + muntins + sill + curtains
+  ctx.strokeStyle='#4a3423';ctx.lineWidth=12;ctx.strokeRect(70,80,226,250);
+  ctx.lineWidth=6;ctx.beginPath();ctx.moveTo(183,86);ctx.lineTo(183,324);ctx.moveTo(76,205);ctx.lineTo(290,205);ctx.stroke();
+  ctx.fillStyle='#5a4030';ctx.fillRect(56,330,254,14);
+  ctx.fillStyle='#6e2f3c';
+  ctx.beginPath();ctx.moveTo(64,74);ctx.quadraticCurveTo(112,190,84,338);ctx.lineTo(64,338);ctx.fill();
+  ctx.beginPath();ctx.moveTo(302,74);ctx.quadraticCurveTo(254,190,282,338);ctx.lineTo(302,338);ctx.fill();
+}
+function drawPainting(x,y,w,h,zoom){
+  shadow(x,y,w,h);
+  ctx.fillStyle='#8a6a34';rr(x-8,y-8,w+16,h+16,4);ctx.fill();
+  ctx.fillStyle='#c8a15a';rr(x-3,y-3,w+6,h+6,3);ctx.fill();
+  grad(x,y,w,h,[[0,'#f2c98a'],[.45,'#e89a6a'],[.62,'#7fa8b8'],[1,'#4a7a94']]);
+  // sun
+  ctx.fillStyle='#fff3cf';ctx.beginPath();ctx.arc(x+w*.72,y+h*.34,h*.13,0,7);ctx.fill();
+  // 9 stars (fading in dawn sky, top-left)
+  ctx.fillStyle='#fff8e2';
+  const stars=[[.08,.12],[.18,.07],[.28,.15],[.12,.26],[.34,.08],[.42,.2],[.05,.38],[.24,.32],[.48,.12]];
+  stars.forEach(s=>{const sx=x+w*s[0],sy=y+h*s[1],r=zoom?4:2.6;
+    ctx.beginPath();ctx.moveTo(sx,sy-r*1.8);ctx.lineTo(sx+r*.5,sy-r*.5);ctx.lineTo(sx+r*1.8,sy);
+    ctx.lineTo(sx+r*.5,sy+r*.5);ctx.lineTo(sx,sy+r*1.8);ctx.lineTo(sx-r*.5,sy+r*.5);
+    ctx.lineTo(sx-r*1.8,sy);ctx.lineTo(sx-r*.5,sy-r*.5);ctx.fill();});
+  // 7 gulls
+  ctx.strokeStyle='#33475e';ctx.lineWidth=zoom?4:2.6;ctx.lineCap='round';
+  const gulls=[[.16,.3],[.3,.22],[.44,.3],[.56,.18],[.66,.28],[.38,.42],[.6,.44]];
+  gulls.forEach(gp=>{const gx=x+w*gp[0],gy=y+h*gp[1],s=zoom?17:11;
+    ctx.beginPath();ctx.moveTo(gx-s,gy);ctx.quadraticCurveTo(gx-s/2,gy-s*.62,gx,gy);
+    ctx.quadraticCurveTo(gx+s/2,gy-s*.62,gx+s,gy);ctx.stroke();});
+  // sea + 3 boats
+  ctx.strokeStyle='rgba(255,255,255,.55)';ctx.lineWidth=2;
+  for(let i=0;i<3;i++){ctx.beginPath();
+    for(let px=0;px<=w;px+=16)ctx.lineTo(x+px,y+h*(.7+i*.1)+Math.sin(px/22+i)*2);ctx.stroke();}
+  [[.22,.8],[.5,.86],[.78,.78]].forEach(b=>{const bx=x+w*b[0],by=y+h*b[1],s=zoom?30:19;
+    ctx.fillStyle='#5a3a28';ctx.beginPath();ctx.moveTo(bx-s,by);ctx.lineTo(bx+s,by);
+    ctx.lineTo(bx+s*.62,by+s*.42);ctx.lineTo(bx-s*.62,by+s*.42);ctx.fill();
+    ctx.strokeStyle='#3d2a1e';ctx.lineWidth=2.4;ctx.beginPath();ctx.moveTo(bx,by);ctx.lineTo(bx,by-s*1.5);ctx.stroke();
+    ctx.fillStyle='#f6efdd';ctx.beginPath();ctx.moveTo(bx,by-s*1.5);ctx.lineTo(bx,by-2);ctx.lineTo(bx+s*.85,by-2);ctx.fill();});
+  if(!zoom)text('“Morning Count”',x+w/2,y+h+24,15,'#cbb98f','center','italic 600');
+}
+function drawClock(x,y,w,h){
+  shadow(x,y,w,h);
+  ctx.fillStyle='#4a3423';rr(x,y,w,h,46);ctx.fill();
+  ctx.fillStyle='#6b4a2f';rr(x+6,y+6,w-12,h-12,42);ctx.fill();
+  ctx.fillStyle='#f2e8d2';ctx.beginPath();ctx.arc(x+w/2,y+52,40,0,7);ctx.fill();
+  ctx.strokeStyle='#8a6a34';ctx.lineWidth=4;ctx.stroke();
+  ctx.fillStyle='#33475e';
+  for(let i=0;i<12;i++){const a=i/12*Math.PI*2;
+    ctx.beginPath();ctx.arc(x+w/2+Math.sin(a)*33,y+52-Math.cos(a)*33,i%3?2:3.4,0,7);ctx.fill();}
+  // hands stopped at 4:15
+  const cx=x+w/2,cy=y+52;
+  ctx.strokeStyle='#22344a';ctx.lineCap='round';
+  ctx.lineWidth=6;ctx.beginPath();ctx.moveTo(cx,cy);
+  ctx.lineTo(cx+Math.sin((4.25/12)*Math.PI*2)*22,cy-Math.cos((4.25/12)*Math.PI*2)*22);ctx.stroke();
+  ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(cx,cy);
+  ctx.lineTo(cx+Math.sin((15/60)*Math.PI*2)*32,cy-Math.cos((15/60)*Math.PI*2)*32);ctx.stroke();
+  ctx.fillStyle='#b8433a';ctx.beginPath();ctx.arc(cx,cy,4.5,0,7);ctx.fill();
+  // pendulum, still
+  ctx.strokeStyle='#c8a15a';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(cx,y+96);ctx.lineTo(cx+16,y+132);ctx.stroke();
+  ctx.fillStyle='#d9a441';ctx.beginPath();ctx.arc(cx+17,y+134,9,0,7);ctx.fill();
+}
+function drawPlant(){
+  ctx.fillStyle='#8a4a34';ctx.beginPath();ctx.moveTo(122,478);ctx.lineTo(190,478);
+  ctx.lineTo(180,542);ctx.lineTo(132,542);ctx.fill();
+  ctx.fillStyle='#a85a40';ctx.fillRect(116,464,80,18);
+  ctx.strokeStyle='#3f7a4a';ctx.lineWidth=5;ctx.lineCap='round';
+  for(let i=0;i<9;i++){const a=-Math.PI/2+(i-4)*.34;
+    ctx.beginPath();ctx.moveTo(156,466);
+    ctx.quadraticCurveTo(156+Math.cos(a)*44,466+Math.sin(a)*52,156+Math.cos(a)*72,466+Math.sin(a)*86+16);ctx.stroke();}
+  ctx.fillStyle='#4f9159';
+  for(let i=0;i<9;i++){const a=-Math.PI/2+(i-4)*.34;
+    ctx.beginPath();ctx.ellipse(156+Math.cos(a)*66,466+Math.sin(a)*80+14,13,6,a,0,7);ctx.fill();}
+  if(!S.flags.plantKey){ctx.fillStyle='#ffd873';ctx.beginPath();ctx.arc(196,470,4,0,7);ctx.fill();
+    ctx.strokeStyle='#ffd873';ctx.lineWidth=2.4;ctx.beginPath();ctx.moveTo(196,470);ctx.lineTo(208,458);ctx.stroke();}
+}
+function drawSafe(){
+  shadow(252,452,168,168);
+  grad(252,452,168,168,[[0,'#3d4a55'],[1,'#232e38']]);
+  ctx.strokeStyle='#141c24';ctx.lineWidth=4;rr(252,452,168,168,10);ctx.stroke();
+  ctx.strokeStyle='rgba(255,255,255,.14)';ctx.lineWidth=2;rr(264,464,144,144,8);ctx.stroke();
+  if(S.flags.safe){ctx.fillStyle='#0d141c';rr(276,476,120,120,6);ctx.fill();
+    text('OPEN',336,536,20,'#7fae8a','center','700');}
+  else{ // dial
+    ctx.fillStyle='#c8ccd2';ctx.beginPath();ctx.arc(336,522,42,0,7);ctx.fill();
+    ctx.fillStyle='#8d949e';ctx.beginPath();ctx.arc(336,522,34,0,7);ctx.fill();
+    ctx.fillStyle='#2a343e';ctx.font='700 13px Georgia';ctx.textAlign='center';
+    for(let i=0;i<10;i++){const a=i/10*Math.PI*2;
+      ctx.fillText(String(i),336+Math.sin(a)*26,522-Math.cos(a)*26+4);}
+    ctx.fillStyle='#b8433a';ctx.beginPath();ctx.moveTo(336,470);ctx.lineTo(328,456);ctx.lineTo(344,456);ctx.fill();
+    ctx.fillStyle='#e8ecf0';ctx.beginPath();ctx.arc(336,522,7,0,7);ctx.fill();
+    text('DIAL',336,592,14,'#9fb4c4','center','700');
+  }
+  ctx.fillStyle='#141c24';ctx.fillRect(262,470,10,34);ctx.fillRect(262,568,10,34);
+}
+function drawDesk(t){
+  shadow(430,398,330,190);
+  ctx.fillStyle='#5a4030';ctx.fillRect(430,430,330,16);           // top
+  ctx.fillStyle='#4a3423';ctx.fillRect(442,446,306,128);          // body
+  // drawer
+  ctx.fillStyle=S.flags.drawer?'#2e2015':'#63462e';rr(452,452,150,74,5);ctx.fill();
+  ctx.strokeStyle='#33241a';ctx.lineWidth=3;rr(452,452,150,74,5);ctx.stroke();
+  if(S.flags.drawer){ctx.fillStyle='#e8dcc0';ctx.fillRect(466,462,120,44);
+    ctx.strokeStyle='#9a8a6a';ctx.lineWidth=2;
+    for(let i=0;i<4;i++){ctx.beginPath();ctx.moveTo(474,472+i*9);ctx.lineTo(578,472+i*9);ctx.stroke();}}
+  ctx.fillStyle='#d9a441';ctx.beginPath();ctx.arc(527,489,7,0,7);ctx.fill();
+  if(!S.flags.drawer){ctx.fillStyle='#1d130b';ctx.beginPath();ctx.arc(527,508,4,0,7);ctx.fill();
+    ctx.fillRect(525,508,4,9);}
+  // cupboard right
+  ctx.fillStyle='#573d29';rr(618,452,116,112,5);ctx.fill();
+  ctx.strokeStyle='#33241a';rr(618,452,116,112,5);ctx.stroke();
+  ctx.fillStyle='#d9a441';ctx.beginPath();ctx.arc(724,508,6,0,7);ctx.fill();
+  // papers, logbook, tea
+  ctx.save();ctx.translate(520,420);ctx.rotate(-.06);ctx.fillStyle='#efe4c8';ctx.fillRect(-56,-12,112,24);
+  ctx.strokeStyle='#9a8a6a';for(let i=0;i<3;i++){ctx.beginPath();ctx.moveTo(-46,-5+i*7);ctx.lineTo(46,-5+i*7);ctx.stroke();}ctx.restore();
+  ctx.fillStyle='#6e2f3c';rr(596,404,86,26,3);ctx.fill();
+  ctx.fillStyle='#efe4c8';ctx.fillRect(602,408,74,18);
+  ctx.fillStyle='#dfe6ec';ctx.beginPath();ctx.ellipse(706,422,17,7,0,0,7);ctx.fill();
+  ctx.fillStyle='#7a4a2a';ctx.beginPath();ctx.ellipse(706,420,13,5,0,0,7);ctx.fill();
+  // oil lamp
+  const fl=Math.sin(t/110)*2;
+  ctx.fillStyle='#8a6a34';ctx.beginPath();ctx.ellipse(742,448,26,9,0,0,7);ctx.fill();
+  ctx.fillRect(734,420,16,26);
+  let g=ctx.createRadialGradient(742,398+fl,2,742,398+fl,44);
+  g.addColorStop(0,'rgba(255,240,190,.95)');g.addColorStop(.35,'rgba(255,180,80,.75)');g.addColorStop(1,'rgba(255,150,50,0)');
+  ctx.fillStyle=g;ctx.beginPath();ctx.arc(742,398+fl,44,0,7);ctx.fill();
+  ctx.fillStyle='#fff2c8';ctx.beginPath();ctx.ellipse(742,402+fl,7,15+fl,0,0,7);ctx.fill();
+  ctx.strokeStyle='rgba(220,235,255,.55)';ctx.lineWidth=2.4;
+  ctx.beginPath();ctx.moveTo(730,424);ctx.quadraticCurveTo(726,384,738,366);
+  ctx.lineTo(746,366);ctx.quadraticCurveTo(758,384,754,424);ctx.stroke();
+}
+function drawBooks(){
+  shadow(800,104,176,330);
+  ctx.fillStyle='#4a3423';ctx.fillRect(800,104,176,330);
+  const cols=['#8a3b3b','#3b5a8a','#3f7a4a','#c8a15a','#6e4a8a','#b86a3a','#4a7a94','#96425a'];
+  for(let shelf=0;shelf<3;shelf++){const sy=140+shelf*104;
+    ctx.fillStyle='#241811';ctx.fillRect(812,sy-32,152,84);
+    let bx=818;
+    for(let i=0;i<9;i++){const bw=12+((i*7+shelf*3)%8),bh=58+((i*11+shelf*5)%20);
+      ctx.fillStyle=cols[(i+shelf*3)%cols.length];ctx.fillRect(bx,sy+48-bh,bw,bh);
+      ctx.fillStyle='rgba(255,240,200,.75)';ctx.fillRect(bx+2,sy+48-bh+7,bw-4,3);
+      bx+=bw+3;if(bx>948)break;}
+    ctx.fillStyle='#5a4030';ctx.fillRect(806,sy+48,164,10);}
+  // little ship in a bottle on top shelf gap
+  ctx.fillStyle='rgba(190,220,240,.35)';rr(884,116,66,34,16);ctx.fill();
+  ctx.fillStyle='#f6efdd';ctx.beginPath();ctx.moveTo(917,124);ctx.lineTo(917,142);ctx.lineTo(934,142);ctx.fill();
+  ctx.fillStyle='#5a3a28';ctx.fillRect(902,142,34,5);
+}
+function drawVent(){
+  shadow(816,462,140,96);
+  ctx.fillStyle='#39434d';rr(816,462,140,96,6);ctx.fill();
+  ctx.strokeStyle='#1c242e';ctx.lineWidth=3;rr(816,462,140,96,6);ctx.stroke();
+  if(S.flags.vent){ctx.fillStyle='#0a0f16';rr(826,472,120,76,4);ctx.fill();
+    ctx.save();ctx.translate(830,552);ctx.rotate(.5);ctx.fillStyle='#39434d';rr(0,0,128,86,6);ctx.fill();
+    ctx.fillStyle='#232e38';for(let i=0;i<5;i++)ctx.fillRect(10,10+i*15,108,7);ctx.restore();}
+  else{ctx.fillStyle='#232e38';for(let i=0;i<5;i++)ctx.fillRect(828,476+i*16,116,8);
+    ctx.fillStyle='#c8ccd2';
+    [[828,474],[944,474],[828,546],[944,546]].forEach(p=>{
+      ctx.beginPath();ctx.arc(p[0],p[1],5,0,7);ctx.fill();
+      ctx.strokeStyle='#5a646e';ctx.lineWidth=2;ctx.beginPath();
+      ctx.moveTo(p[0]-3.4,p[1]);ctx.lineTo(p[0]+3.4,p[1]);ctx.stroke();});}
+}
+function drawCat(t){
+  ctx.save();ctx.translate(258,4);
+  const br=Math.sin(t/900)*2;
+  ctx.fillStyle='#3a3f4a';ctx.beginPath();ctx.ellipse(640,600+br*.4,74,26-br,0,0,7);ctx.fill();
+  ctx.beginPath();ctx.arc(578,592+br*.4,24,0,7);ctx.fill();
+  ctx.beginPath();ctx.moveTo(562,576);ctx.lineTo(566,556);ctx.lineTo(580,570);ctx.fill();
+  ctx.beginPath();ctx.moveTo(586,570);ctx.lineTo(598,556);ctx.lineTo(600,578);ctx.fill();
+  ctx.strokeStyle='#3a3f4a';ctx.lineWidth=11;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(706,606);ctx.quadraticCurveTo(752,600,744,572+Math.sin(t/700)*4);ctx.stroke();
+  ctx.strokeStyle='#565e6e';ctx.lineWidth=5;
+  for(let i=0;i<4;i++){ctx.beginPath();ctx.arc(612+i*26,596,16,Math.PI*1.15,Math.PI*1.7);ctx.stroke();}
+  ctx.strokeStyle='#c8ccd2';ctx.lineWidth=2.4;
+  ctx.beginPath();ctx.arc(572,592,6,.2,2.6);ctx.stroke();
+  text('z',548,556+Math.sin(t/600)*3,20,'rgba(200,215,235,.8)','center','italic 700');
+  text('z',532,536+Math.sin(t/600+1)*3,15,'rgba(200,215,235,.55)','center','italic 700');
+  ctx.restore();
+}
+function drawDoor(t){
+  shadow(1010,96,222,512);
+  const open=S.won;
+  ctx.fillStyle='#33241a';ctx.fillRect(1002,88,238,528);
+  if(open){grad(1018,104,206,496,[[0,'#ffe9b0'],[1,'#f2b96a']]);
+    ctx.fillStyle='#fff8e2';ctx.beginPath();ctx.arc(1121,300,86,0,7);ctx.fill();}
+  else{
+    grad(1018,104,206,496,[[0,'#6b4a2f'],[1,'#4e3520']]);
+    ctx.strokeStyle='rgba(0,0,0,.4)';ctx.lineWidth=3;
+    for(let i=1;i<4;i++){ctx.beginPath();ctx.moveTo(1018+i*51,104);ctx.lineTo(1018+i*51,600);ctx.stroke();}
+    ctx.strokeStyle='#3a2817';ctx.lineWidth=5;rr(1042,132,158,150,6);ctx.stroke();rr(1042,452,158,118,6);ctx.stroke();
+    ctx.fillStyle='#2a2f36';[150,320,540].forEach(y=>ctx.fillRect(1010,y,26,44));
+    // padlock
+    const px=1065,py=344;
+    ctx.strokeStyle=S.flags.padlock?'#7fae8a':'#c8ccd2';ctx.lineWidth=9;
+    ctx.beginPath();ctx.arc(px,py-16,17,Math.PI,S.flags.padlock?Math.PI*1.75:0);ctx.stroke();
+    ctx.fillStyle=S.flags.padlock?'#5a7a62':'#8d949e';rr(px-26,py-14,52,46,8);ctx.fill();
+    ctx.fillStyle='#1c242e';ctx.beginPath();ctx.arc(px,py+6,7,0,7);ctx.fill();ctx.fillRect(px-3,py+6,6,13);
+    text(S.flags.padlock?'OPEN':'LOCK 1',px,py+52,13,S.flags.padlock?'#9fd3a8':'#d8c9a8','center','700');
+    // keypad
+    const kx=1162,ky=344;
+    ctx.fillStyle='#232e38';rr(kx-34,ky-48,68,96,8);ctx.fill();
+    ctx.strokeStyle='#4a5a68';ctx.lineWidth=2.4;rr(kx-34,ky-48,68,96,8);ctx.stroke();
+    ctx.fillStyle=S.flags.keypad?'#2e7a4a':'#12303e';rr(kx-24,ky-38,48,20,3);ctx.fill();
+    text(S.flags.keypad?'✓':'····',kx,ky-27,15,S.flags.keypad?'#c9ffd8':'#7fd4e8','center','700','monospace');
+    ctx.fillStyle='#c8ccd2';
+    for(let r=0;r<3;r++)for(let c=0;c<3;c++){ctx.beginPath();
+      ctx.arc(kx-18+c*18,ky-4+r*17,5.4,0,7);ctx.fill();}
+    text(S.flags.keypad?'OPEN':'LOCK 2',kx,ky+64,13,S.flags.keypad?'#9fd3a8':'#d8c9a8','center','700');
+    // handle socket / handle
+    const hx=1107,hy=452;
+    ctx.fillStyle='#c8a15a';ctx.beginPath();ctx.arc(hx,hy,15,0,7);ctx.fill();
+    if(S.flags.handle){ctx.strokeStyle='#e0b34e';ctx.lineWidth=11;ctx.lineCap='round';
+      ctx.beginPath();ctx.moveTo(hx,hy);ctx.lineTo(hx+52,hy+8);ctx.stroke();
+      ctx.fillStyle='#f2cd72';ctx.beginPath();ctx.arc(hx+54,hy+8,8,0,7);ctx.fill();
+      text('READY',hx+8,hy+40,13,'#9fd3a8','center','700');}
+    else{ctx.fillStyle='#1d130b';ctx.beginPath();ctx.arc(hx,hy,8,0,7);ctx.fill();
+      ctx.fillRect(hx-3,hy-3,16,6);
+      text('NO HANDLE',hx+8,hy+40,13,'#e8a898','center','700');}
+  }
+  text('THE DOOR',1121,72,17,'#d8c9a8','center','700');
+}
+function drawItemIcon(id,x,y,s){
+  const it=ITEMS[id];ctx.save();ctx.translate(x,y);ctx.scale(s,s);
+  ctx.strokeStyle=it.color;ctx.fillStyle=it.color;ctx.lineCap='round';
+  if(it.icon==='key'){ctx.lineWidth=5;ctx.beginPath();ctx.arc(-12,0,10,0,7);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(-3,0);ctx.lineTo(22,0);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(15,0);ctx.lineTo(15,9);ctx.moveTo(22,0);ctx.lineTo(22,11);ctx.stroke();}
+  else if(it.icon==='driver'){ctx.lineWidth=6;ctx.beginPath();ctx.moveTo(4,-16);ctx.lineTo(18,-24);ctx.stroke();
+    ctx.fillStyle='#c8ccd2';ctx.fillRect(15,-27,10,5);
+    ctx.save();ctx.rotate(.7);rr(-22,-8,30,16,7);ctx.fillStyle=it.color;ctx.fill();ctx.restore();}
+  else{ctx.beginPath();ctx.arc(-14,0,11,0,7);ctx.fill();
+    ctx.lineWidth=9;ctx.beginPath();ctx.moveTo(-8,0);ctx.lineTo(24,4);ctx.stroke();
+    ctx.beginPath();ctx.arc(26,4,7,0,7);ctx.fill();}
+  ctx.restore();
+}
+function drawHUD(t){
+  // top bar: title, locks, timer
+  ctx.fillStyle='rgba(8,14,24,.72)';rr(18,14,470,44,10);ctx.fill();
+  text('🗝 The Lantern Keeper’s Room',36,37,19,'#f0e2c0','left','700');
+  ctx.fillStyle='rgba(8,14,24,.72)';rr(792,14,470,44,10);ctx.fill();
+  const names=['Padlock','Keypad','Handle'],done=[S.flags.padlock,S.flags.keypad,S.flags.handle];
+  names.forEach((n,i)=>{const x=820+i*118;
+    text((done[i]?'✓ ':'🔒 ')+n,x,37,16,done[i]?'#9fd3a8':'#cbb98f','left','700');});
+  const el=S.screen==='play'?(performance.now()-S.startAt)/1000:S.elapsed;
+  const mm=String(Math.floor(el/60)).padStart(2,'0'),ss=String(Math.floor(el%60)).padStart(2,'0');
+  text(mm+':'+ss,1246,37,18,'#dfeaff','right','700','monospace');
+  // hover label
+  if(S.hover&&S.screen==='play'&&!S.panel){
+    ctx.strokeStyle='rgba(255,216,115,.9)';ctx.lineWidth=2.6;ctx.setLineDash([7,5]);
+    rr(S.hover.x,S.hover.y,S.hover.w,S.hover.h,10);ctx.stroke();ctx.setLineDash([]);
+    ctx.font='600 16px Georgia';const tw=ctx.measureText(S.hover.label).width+26;
+    const lx=Math.min(Math.max(S.hover.x+S.hover.w/2-tw/2,10),W-tw-10);
+    const ly=S.hover.y>70?S.hover.y-34:S.hover.y+S.hover.h+8;
+    ctx.fillStyle='rgba(8,14,24,.88)';rr(lx,ly,tw,30,8);ctx.fill();
+    text(S.hover.label,lx+tw/2,ly+16,16,'#ffe9b0','center','600');
+  }
+  // message
+  if(S.msg&&performance.now()-S.msgT<9000){
+    ctx.font='600 19px Georgia';
+    const words=S.msg.split(' ');let line='',lines=[];
+    words.forEach(w=>{if(ctx.measureText(line+' '+w).width>860){lines.push(line);line=w;}else line=line?line+' '+w:w;});
+    lines.push(line);
+    const bh=lines.length*26+22;
+    ctx.fillStyle='rgba(8,14,24,.86)';rr(190,640-bh,900,bh,12);ctx.fill();
+    ctx.strokeStyle='rgba(200,161,90,.6)';ctx.lineWidth=1.6;rr(190,640-bh,900,bh,12);ctx.stroke();
+    lines.forEach((l,i)=>text(l,640,640-bh+24+i*26,19,'#f4ecd8','center','600'));
+  }
+  // inventory bar
+  grad(0,652,W,68,[[0,'#1a2a3e'],[1,'#101c2c']]);
+  ctx.fillStyle='#c8a15a';ctx.fillRect(0,652,W,2.4);
+  text('INVENTORY',36,686,15,'#9fb4c4','left','700');
+  if(!S.inv.length)text('— empty pockets. Click things in the room. —',250,686,16,'#6e8296','left','italic 600');
+  S.inv.forEach((id,i)=>{const bx=250+i*92;
+    ctx.fillStyle=S.selected===id?'#3a4f68':'#22344a';rr(bx,658,80,54,9);ctx.fill();
+    ctx.strokeStyle=S.selected===id?'#ffd873':'#41586e';ctx.lineWidth=S.selected===id?2.6:1.6;
+    rr(bx,658,80,54,9);ctx.stroke();
+    drawItemIcon(id,bx+40,678,.82);
+    text(ITEMS[id].name.split(' ').slice(-1)[0],bx+40,702,11,'#cbb98f','center','700');});
+  ctx.fillStyle='#22344a';rr(1040,658,100,48,9);ctx.fill();
+  text(S.muted?'🔇 Muted':'🔊 Sound',1090,683,15,'#dfeaff','center','700');
+  ctx.fillStyle='#6e4a1e';rr(1152,658,112,48,9);ctx.fill();
+  text('💡 Hint (H)',1208,683,16,'#ffe9b0','center','700');
+}
+function panelBase(title,sub){
+  ctx.fillStyle='rgba(4,8,16,.66)';ctx.fillRect(0,0,W,H);
+  shadow(358,104,564,452);
+  grad(358,104,564,452,[[0,'#2c3f57'],[1,'#1d2c3f']]);
+  ctx.strokeStyle='#c8a15a';ctx.lineWidth=2.4;rr(358,104,564,452,16);ctx.stroke();
+  text(title,640,146,27,'#f0e2c0','center','700');
+  if(sub)text(sub,640,180,16,'#aebfd2','center','italic 600');
+  ctx.fillStyle='#6e2f3c';rr(876,112,38,38,9);ctx.fill();
+  text('✕',895,132,19,'#fff','center','700');
+}
+function drawPanel(t){
+  const cx=640,cy=360;
+  if(S.panel==='keypad'){
+    panelBase('🔢 Keypad lock','Four digits. The keeper chose a time he would never forget.');
+    ctx.fillStyle='#0d2531';rr(cx-130,cy-128,260,62,10);ctx.fill();
+    ctx.strokeStyle='#2e7a8a';ctx.lineWidth=2;rr(cx-130,cy-128,260,62,10);ctx.stroke();
+    text((S.keypad+'····').slice(0,4).split('').join(' '),cx,cy-96,38,'#7fd4e8','center','700','monospace');
+    const keys=['1','2','3','4','5','6','7','8','9','C','0','⏎'];
+    keys.forEach((k,i)=>{const kx=cx-105+(i%3)*74,ky=cy-40+Math.floor(i/3)*66;
+      ctx.fillStyle=k==='⏎'?'#2e7a4a':k==='C'?'#6e2f3c':'#33475e';rr(kx,ky,62,54,10);ctx.fill();
+      ctx.strokeStyle='rgba(255,255,255,.18)';rr(kx,ky,62,54,10);ctx.stroke();
+      text(k,kx+31,ky+28,24,'#f4ecd8','center','700');});
+    text('Type digits, Enter to try · Esc to step back',cx,cy+238,14,'#8fa6ba','center','600');
+  }else if(S.panel==='dial'){
+    panelBase('🎛 The iron safe','Three numbers on the dial. Something in this room counts them for you.');
+    for(let i=0;i<3;i++){const dx=cx-130+i*130;
+      ctx.fillStyle=S.dialSel===i?'#6e4a1e':'#33475e';rr(dx-46,cy-118,92,46,10);ctx.fill();
+      text('▲',dx,cy-94,22,'#ffe9b0','center','700');
+      ctx.fillStyle='#101c2c';rr(dx-46,cy-62,92,104,12);ctx.fill();
+      ctx.strokeStyle=S.dialSel===i?'#ffd873':'#41586e';ctx.lineWidth=2.6;rr(dx-46,cy-62,92,104,12);ctx.stroke();
+      text(String(S.dial[i]),dx,cy-8,64,'#f4ecd8','center','700','monospace');
+      ctx.fillStyle=S.dialSel===i?'#6e4a1e':'#33475e';rr(dx-46,cy+52,92,46,10);ctx.fill();
+      text('▼',dx,cy+76,22,'#ffe9b0','center','700');}
+    ctx.fillStyle='#2e7a4a';rr(cx-90,cy+128,180,54,12);ctx.fill();
+    text('Try the dial',cx,cy+156,21,'#eaffef','center','700');
+    text('Arrow keys turn the selected wheel · Enter to try',cx,cy+216,14,'#8fa6ba','center','600');
+  }else if(S.panel==='painting'){
+    panelBase('🖼 “Morning Count”','The keeper painted this from the window. He counted everything twice.');
+    drawPainting(448,212,384,278,true);
+    text('Gulls over the water, boats coming home, stars not yet gone.',cx,524,16,'#cbb98f','center','italic 600');
+  }else if(S.panel==='clock'){
+    panelBase('🕓 The stopped clock','Its pendulum hangs still, mid-swing, like it was stopped on purpose.');
+    ctx.fillStyle='#f2e8d2';ctx.beginPath();ctx.arc(cx,356,118,0,7);ctx.fill();
+    ctx.strokeStyle='#8a6a34';ctx.lineWidth=8;ctx.stroke();
+    ctx.fillStyle='#33475e';ctx.font='700 30px Georgia';ctx.textAlign='center';
+    for(let i=1;i<=12;i++){const a=i/12*Math.PI*2;
+      ctx.fillText(String(i),cx+Math.sin(a)*92,356-Math.cos(a)*92+10);}
+    ctx.strokeStyle='#22344a';ctx.lineCap='round';ctx.lineWidth=13;
+    ctx.beginPath();ctx.moveTo(cx,356);
+    ctx.lineTo(cx+Math.sin(4.25/12*Math.PI*2)*62,356-Math.cos(4.25/12*Math.PI*2)*62);ctx.stroke();
+    ctx.lineWidth=9;ctx.beginPath();ctx.moveTo(cx,356);
+    ctx.lineTo(cx+Math.sin(15/60*Math.PI*2)*92,356-Math.cos(15/60*Math.PI*2)*92);ctx.stroke();
+    ctx.fillStyle='#b8433a';ctx.beginPath();ctx.arc(cx,356,10,0,7);ctx.fill();
+    text('The hands stopped at four-fifteen.',cx,524,18,'#cbb98f','center','italic 600');
+  }else if(S.panel==='note'){
+    panelBase('✉ The keeper’s note','Folded twice, tucked under the screwdriver.');
+    ctx.save();ctx.translate(cx,356);ctx.rotate(-.02);
+    ctx.fillStyle='#efe4c8';rr(-230,-118,460,236,6);ctx.fill();
+    ctx.strokeStyle='#c9b98f';ctx.lineWidth=2;rr(-230,-118,460,236,6);ctx.stroke();
+    ctx.fillStyle='#4a3a26';ctx.font='italic 600 24px Georgia';ctx.textAlign='center';
+    ['“If you are reading this, the light','went out and I stopped the clock','at the minute it died — so the','next keeper would know when.”','','— E. Vane, keeper'].forEach((l,i)=>
+      ctx.fillText(l,0,-72+i*34));
+    ctx.restore();
+  }
+}
+function drawTitle(t){
+  drawRoom(t);
+  ctx.fillStyle='rgba(4,8,16,.58)';ctx.fillRect(0,0,W,H);
+  text('🗝',640,168,54,'#ffd873','center','700');
+  text('The Lantern Keeper’s Room',640,240,58,'#f6ecd2','center','700');
+  text('One room. Three locks. Every clue in plain sight.',640,296,23,'#cbb98f','center','italic 600');
+  const lines=['You woke on the keeper’s cot with the lamp lit and the door locked',
+    'three ways: a padlock, a keypad, and no handle at all.',
+    'Search the room, fill your pockets, and walk out before dawn.'];
+  lines.forEach((l,i)=>text(l,640,352+i*32,19,'#d8e2ee','center','600'));
+  const pulse=.75+.25*Math.sin(t/380);
+  ctx.fillStyle='rgba(110,74,30,'+pulse+')';rr(490,472,300,62,14);ctx.fill();
+  ctx.strokeStyle='#ffd873';ctx.lineWidth=2.4;rr(490,472,300,62,14);ctx.stroke();
+  text('▶  Begin the escape',640,504,24,'#fff3cf','center','700');
+  text('Mouse to search · H for a hint · M to mute · R to restart',640,578,16,'#8fa6ba','center','600');
+}
+function drawWin(t){
+  drawRoom(t);
+  ctx.fillStyle='rgba(20,14,4,.45)';ctx.fillRect(0,0,W,H);
+  text('🌅',640,150,56,'#ffd873','center','700');
+  text('You are out.',640,226,60,'#fff3cf','center','700');
+  text('Dawn is coming up over the water, and Miso follows you out like she planned it.',640,282,20,'#f0e2c0','center','italic 600');
+  const mm=Math.floor(S.elapsed/60),ss=Math.floor(S.elapsed%60);
+  const stars=S.hints===0&&S.elapsed<420?3:(S.hints<=2?2:1);
+  text('★'.repeat(stars)+'☆'.repeat(3-stars),640,348,52,'#ffd873','center','700');
+  text('Escaped in '+mm+'m '+String(ss).padStart(2,'0')+'s · '+S.hints+' hint'+(S.hints===1?'':'s')+' used',640,404,22,'#dfeaff','center','700');
+  text(stars===3?'A keeper’s escape — no hints, no wasted motion.':
+       stars===2?'Clean work. The keeper would nod, once.':
+       'Out is out. The seagulls applaud politely.',640,444,18,'#cbb98f','center','italic 600');
+  ctx.fillStyle='rgba(110,74,30,.92)';rr(500,492,280,58,14);ctx.fill();
+  ctx.strokeStyle='#ffd873';ctx.lineWidth=2.4;rr(500,492,280,58,14);ctx.stroke();
+  text('↻  Play again',640,522,23,'#fff3cf','center','700');
+}
+function frame(t){
+  ctx.save();
+  if(S.shake>0){ctx.translate((Math.random()-.5)*S.shake,(Math.random()-.5)*S.shake);S.shake*=.82;if(S.shake<.4)S.shake=0;}
+  if(S.screen==='title')drawTitle(t);
+  else if(S.screen==='win'){drawWin(t);drawHUD(t);}
+  else{drawRoom(t);drawHUD(t);if(S.panel)drawPanel(t);}
+  ctx.restore();
+  requestAnimationFrame(frame);
+}
+/* screenshot presets (?shot=room|title|keypad|win) */
+const shot=new URLSearchParams(location.search).get('shot');
+if(shot==='room'||shot==='keypad'||shot==='win'){
+  S.screen='play';S.startAt=performance.now()-754000;
+  S.inv=['smallkey','screwdriver','ironkey'];S.selected='ironkey';
+  S.flags={plantKey:true,drawer:true,vent:true,padlock:true};
+  say('The iron key turns with a deep, satisfying clunk. One lock down — keypad and handle to go.');
+  if(shot==='keypad'){S.panel='keypad';S.keypad='04';}
+  if(shot==='win'){S.flags.keypad=true;S.flags.handle=true;S.inv.push('handle');
+    S.won=true;S.screen='win';S.elapsed=754;S.hints=1;}
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
