@@ -7,7 +7,7 @@
 // copies game/ and screenshots/ to the output directory, and writes
 // the dossier with the vendored library below.
 
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,22 +18,41 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 
 // ---- Lantern Keeper preflight (original to this entry) ----
 // Fail loudly, before copying anything, if a promised deliverable is
-// missing, a screenshot is oversized, or the game reaches for the network.
+// missing, a screenshot is oversized, the game reaches for the network,
+// or a link in the puzzle chain has gone missing from the page.
 function preflightLantern(): string[] {
   const problems: string[] = [];
   const required = ['game/index.html', 'vendor/makefun-game.ts', 'LICENSE'];
   for (const rel of required) {
     if (!existsSync(join(here, rel))) problems.push('missing ' + rel);
   }
+  if (problems.length) return problems;
   const html = readFileSync(join(here, 'game/index.html'), 'utf8');
-  for (const needle of ['https://', 'http://', 'fetch(', 'XMLHttpRequest']) {
-    if (html.includes(needle)) problems.push('game/index.html must stay offline, found ' + needle);
+  for (const needle of ['https://', 'http://', 'fetch(', 'XMLHttpRequest', 'WebSocket']) {
+    if (html.includes(needle)) {
+      problems.push('game/index.html must stay offline, found ' + needle);
+    }
   }
-  for (const clue of ['0415', '7-3-9', 'Morning Count']) {
+  // The chain, end to end: pot key, drawer, vent, padlock; clock code;
+  // painting counts; safe handle; three locks on the door.
+  const chain = [
+    'smallkey', 'screwdriver', 'ironkey', 'handle',
+    '0415', '7-3-9', 'Morning Count', 'locksOpen',
+  ];
+  for (const clue of chain) {
     if (!html.includes(clue)) problems.push('puzzle chain broken, missing ' + clue);
   }
-  const shots = readdirSync(join(here, 'screenshots')).filter((n) => /\.(jpe?g|png)$/i.test(n));
-  if (shots.length < 3 || shots.length > 4) problems.push('need 3-4 screenshots, found ' + shots.length);
+  const shots = readdirSync(join(here, 'screenshots'))
+    .filter((n) => /\.(jpe?g|png)$/i.test(n));
+  if (shots.length < 3 || shots.length > 4) {
+    problems.push('need 3-4 screenshots, found ' + shots.length);
+  }
+  for (const name of shots) {
+    const bytes = statSync(join(here, 'screenshots', name)).size;
+    if (bytes > 262144) {
+      problems.push('screenshot ' + name + ' is ' + bytes + ' bytes (max 262144)');
+    }
+  }
   return problems;
 }
 const lanternProblems = preflightLantern();
@@ -47,7 +66,9 @@ const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+if (existsSync(join(here, 'screenshots'))) {
+  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+}
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
